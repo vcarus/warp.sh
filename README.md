@@ -124,6 +124,13 @@ WARP_DNS=1.1.1.1,1.0.0.1 bash warp.sh wg4
 - Ubuntu and Debian derivatives (Linux Mint, Pop!\_OS, Kali, Raspberry Pi OS) are routed by `ID_LIKE`, so they are no longer rejected for reporting their own `ID`. The same now applies to Arch derivatives for `wireguard-tools`.
 - Rolling releases that carry no `VERSION_ID` (Debian testing/sid, Kali) are no longer rejected as being older than Debian 10.
 
+### Hardening
+
+- Downloaded release binaries are checksum verified before anything is unpacked onto `PATH` or executed as root. Both publishing layouts are handled — a per asset `.sha256` and a shared `checksums.txt` — and a mismatch aborts the install.
+- Files holding a private key are created `0600` instead of inheriting the `0644` that root's default umask produces: `/etc/wireguard/wgcf.conf`, and `wgcf-account.toml` and `wgcf-profile.conf` both while `wgcf` writes them into the working directory and after they are moved to `/etc/warp` (now `0700`).
+- Moving the generated profile no longer globs `wgcf*`, which swept unrelated files out of the working directory and into `/etc/warp`.
+- A failed signing key download is caught rather than leaving an empty keyring behind, and a release asset URL that is not HTTPS is refused.
+
 ## Credits
 
 - [Cloudflare WARP](https://1.1.1.1/)

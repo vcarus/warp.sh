@@ -227,6 +227,13 @@ Install_WARP_Client_Debian() {
     Get_WARP_Client_Repo_CodeName
     Install_Requirements_Debian
     curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+    # A failed fetch would otherwise leave an empty keyring behind, turning a
+    # network error into a confusing signature error later on.
+    if [[ ! -s /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg ]]; then
+        log ERROR "Failed to fetch the Cloudflare signing key."
+        rm -f /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+        exit 1
+    fi
     echo "deb [arch=${SysInfo_Arch_deb} signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${WARP_Client_Repo_CodeName} main" | tee /etc/apt/sources.list.d/cloudflare-client.list
     apt update
     apt install cloudflare-warp -y
@@ -438,13 +445,41 @@ Get_Release_Arch_Keyword() {
     log INFO "Architecture: ${OS_Arch} ${PkgTool}"
 }
 
+# Checks a downloaded file against the checksum the project publishes alongside
+# it. Both layouts in use are handled: a per asset '<asset>.sha256', and a single
+# 'checksums.txt' listing every asset. The download is executed as root, so a
+# published checksum that does not match is fatal.
+Verify_SHA256() {
+    local File="${1}" URL="${2}"
+    # Declared separately: within one `local` statement a name cannot yet see a
+    # value assigned to an earlier name in that same statement.
+    local AssetName="${URL##*/}"
+    local Expected Actual
+    Expected=$(curl -fsSL "${URL}.sha256" 2>/dev/null | awk '{print $1}' | head -1)
+    if [[ -z ${Expected} ]]; then
+        Expected=$(curl -fsSL "${URL%/*}/checksums.txt" 2>/dev/null | awk -v n="${AssetName}" '$2 == n {print $1}' | head -1)
+    fi
+    if [[ -z ${Expected} ]]; then
+        log WARN "${AssetName} publishes no checksum, its integrity cannot be verified."
+        return 0
+    fi
+    Actual=$(sha256sum "${File}" | awk '{print $1}')
+    if [[ ${Actual} != "${Expected}" ]]; then
+        log ERROR "Checksum mismatch for ${AssetName}!"
+        log ERROR "  expected: ${Expected}"
+        log ERROR "  actual:   ${Actual}"
+        return 1
+    fi
+    log INFO "Checksum verified: ${AssetName}"
+}
+
 # Installs the latest release binary of a GitHub project into Bin_InstallDir.
 #   $1 binary name                  $2 GitHub <owner>/<repo>
 #   $3 release asset keyword        $4 'archive' for a .tar.gz asset, else 'binary'
 #   $5 flag that makes the binary print something once it works
 Install_GitHub_Binary() {
     local BinName="${1}" Repo="${2}" AssetKeyword="${3}" AssetType="${4}" VersionFlag="${5}"
-    local BinFile="${Bin_InstallDir}/${BinName}" AssetFilter DownloadURL
+    local BinFile="${Bin_InstallDir}/${BinName}" AssetFilter DownloadURL TmpFile
     if [[ ${AssetType} = archive ]]; then
         AssetFilter='browser_download_url.*gz"'
     else
@@ -456,15 +491,32 @@ Install_GitHub_Binary() {
         log ERROR "No ${BinName} release asset matching '${AssetKeyword}' was found."
         exit 1
     fi
+    if [[ ${DownloadURL} != https://* ]]; then
+        log ERROR "Refusing to download ${BinName} over a non-HTTPS URL: ${DownloadURL}"
+        exit 1
+    fi
     log INFO "Download URL: ${DownloadURL}"
     log INFO "Installing ${BinName}..."
+    # Download to a temporary file so the checksum can be checked before anything
+    # is unpacked into a directory on PATH or executed.
+    TmpFile=$(mktemp) || exit 1
+    if ! curl -LS "${DownloadURL}" -o "${TmpFile}"; then
+        rm -f "${TmpFile}"
+        log ERROR "Failed to download ${BinName}."
+        exit 1
+    fi
+    if ! Verify_SHA256 "${TmpFile}" "${DownloadURL}"; then
+        rm -f "${TmpFile}"
+        exit 1
+    fi
     mkdir -p ${Bin_InstallDir}
     if [[ ${AssetType} = archive ]]; then
-        curl -LS "${DownloadURL}" | tar xzC ${Bin_InstallDir} ${BinName}
+        tar xzf "${TmpFile}" -C ${Bin_InstallDir} ${BinName}
+        chmod 0755 ${BinFile}
     else
-        curl -LS "${DownloadURL}" -o ${BinFile}
+        install -m 0755 "${TmpFile}" ${BinFile}
     fi
-    chmod +x ${BinFile}
+    rm -f "${TmpFile}"
     if [[ ! $(echo ${PATH} | grep ${Bin_InstallDir}) ]]; then
         ln -sf ${BinFile} /usr/bin/${BinName}
     fi
@@ -489,7 +541,12 @@ Register_WARP_Account() {
     while [[ ! -f wgcf-account.toml ]]; do
         Install_wgcf
         log INFO "Cloudflare WARP Account registration in progress..."
-        yes | wgcf register
+        # wgcf writes the account key into the working directory, so restrict the
+        # mode it is created with rather than widening it again afterwards.
+        (
+            umask 077
+            yes | wgcf register
+        )
         sleep 5
     done
 }
@@ -498,14 +555,23 @@ Generate_WGCF_Profile() {
     while [[ ! -f ${WGCF_Profile} ]]; do
         Register_WARP_Account
         log INFO "WARP WireGuard profile (wgcf-profile.conf) generation in progress..."
-        wgcf generate
+        (
+            umask 077
+            wgcf generate
+        )
     done
     Uninstall_wgcf
 }
 
 Backup_WGCF_Profile() {
     mkdir -p ${WGCF_ProfileDir}
-    mv -f wgcf* ${WGCF_ProfileDir}
+    chmod 0700 ${WGCF_ProfileDir}
+    # Name the two files wgcf produces rather than globbing wgcf*, which also
+    # swept up unrelated files that happened to sit in the working directory.
+    mv -f wgcf-account.toml ${WGCF_ProfileDir} 2>/dev/null
+    mv -f ${WGCF_Profile} ${WGCF_ProfileDir} 2>/dev/null
+    # Covers profiles generated before the umask above was in place.
+    chmod 0600 ${WGCF_ProfileDir}/wgcf-account.toml ${WGCF_ProfileDir}/${WGCF_Profile} 2>/dev/null
 }
 
 Read_WGCF_Profile() {
@@ -893,7 +959,10 @@ Set_WireGuard_Interface_DNS() {
 Generate_WireGuardProfile_Interface() {
     Get_WireGuard_Interface_MTU
     log INFO "WireGuard profile (${WireGuard_ConfPath}) generation in progress..."
-    mkdir -p "$(dirname ${WireGuard_ConfPath})"
+    mkdir -p "$(dirname "${WireGuard_ConfPath}")"
+    # The profile holds the interface private key. Create it 0600 up front so it
+    # is never briefly world readable; wg-quick warns about that too.
+    install -m 0600 /dev/null ${WireGuard_ConfPath}
     cat <<EOF >${WireGuard_ConfPath}
 # Generated by vcarus/warp.sh
 # Visit https://github.com/vcarus/warp.sh for more information

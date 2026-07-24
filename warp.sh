@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 #
-# https://github.com/P3TERX/warp.sh
+# https://github.com/vcarus/warp.sh
 # Description: Cloudflare WARP Installer
 # System Required: Debian, Ubuntu, Fedora, CentOS, Oracle Linux, Arch Linux
-# Version: 1.0.40_Final
+# Version: 1.0.41
+#
+# Fork of https://github.com/P3TERX/warp.sh
 #
 # MIT License
 #
 # Copyright (c) 2021-2024 P3TERX <https://p3terx.com>
+# Modifications copyright (c) 2026 vcarus <https://github.com/vcarus>
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -28,7 +31,7 @@
 # SOFTWARE.
 #
 
-shVersion='1.0.40_Final'
+shVersion='1.0.41'
 
 FontColor_Red="\033[31m"
 FontColor_Red_Bold="\033[1;31m"
@@ -80,6 +83,9 @@ WGCF_Profile='wgcf-profile.conf'
 WGCF_ProfileDir="/etc/warp"
 WGCF_ProfilePath="${WGCF_ProfileDir}/${WGCF_Profile}"
 
+Bin_InstallDir='/usr/local/bin'
+GitHub_API_URL='https://api.github.com/repos'
+
 WireGuard_Interface='wgcf'
 WireGuard_ConfPath="/etc/wireguard/${WireGuard_Interface}.conf"
 
@@ -87,6 +93,14 @@ WireGuard_Interface_DNS_IPv4='8.8.8.8,8.8.4.4'
 WireGuard_Interface_DNS_IPv6='2001:4860:4860::8888,2001:4860:4860::8844'
 WireGuard_Interface_DNS_46="${WireGuard_Interface_DNS_IPv4},${WireGuard_Interface_DNS_IPv6}"
 WireGuard_Interface_DNS_64="${WireGuard_Interface_DNS_IPv6},${WireGuard_Interface_DNS_IPv4}"
+
+# The WireGuard profile has no `DNS =` line by default, so the system resolver is
+# left untouched. Opt back in with `--dns`, `--dns=1.1.1.1,1.0.0.1` or WARP_DNS=.
+# Enabling it requires a resolvconf provider, which is `openresolv` on older
+# distributions and `systemd-resolved` on Ubuntu >= 24.04, where openresolv was
+# dropped from the archive.
+WireGuard_Interface_DNS_Enabled='0'
+WireGuard_Interface_DNS_Custom=''
 WireGuard_Interface_Rule_table='51888'
 WireGuard_Interface_Rule_fwmark='51888'
 WireGuard_Interface_MTU='1280'
@@ -109,6 +123,9 @@ CF_Trace_URL='https://www.cloudflare.com/cdn-cgi/trace'
 Get_System_Info() {
     source /etc/os-release
     SysInfo_OS_CodeName="${VERSION_CODENAME}"
+    # Derivatives such as Linux Mint report their own codename in VERSION_CODENAME
+    # and the upstream one here, which is what the package repositories carry.
+    SysInfo_OS_CodeName_Upstream="${UBUNTU_CODENAME}"
     SysInfo_OS_Name_lowercase="${ID}"
     SysInfo_OS_Name_Full="${PRETTY_NAME}"
     SysInfo_RelatedOS="${ID_LIKE}"
@@ -117,6 +134,17 @@ Get_System_Info() {
     SysInfo_Kernel_Ver_minor="$(uname -r | awk -F . '{print $2}')"
     SysInfo_Arch="$(uname -m)"
     SysInfo_Virt="$(systemd-detect-virt)"
+    case ${SysInfo_Arch} in
+    x86_64 | amd64)
+        SysInfo_Arch_deb='amd64'
+        ;;
+    aarch64 | arm64)
+        SysInfo_Arch_deb='arm64'
+        ;;
+    *)
+        SysInfo_Arch_deb=''
+        ;;
+    esac
     case ${SysInfo_RelatedOS} in
     *fedora* | *rhel*)
         SysInfo_OS_Ver_major="$(rpm -E '%{rhel}')"
@@ -150,39 +178,73 @@ Install_Requirements_Debian() {
     fi
 }
 
+# Codenames Cloudflare currently builds packages for. Anything outside these lists
+# is probed against the repository before giving up, so a release that ships after
+# this script was written still installs without an edit here.
+WARP_Client_Repo_Ubuntu='xenial bionic focal jammy noble resolute'
+WARP_Client_Repo_Debian='stretch buster bullseye bookworm trixie'
+
+Check_WARP_Client_Repo_CodeName() {
+    curl -sfL -o /dev/null --connect-timeout 10 "https://pkg.cloudflareclient.com/dists/${1}/Release"
+}
+
+# Resolves the codename to point the apt repository at, into WARP_Client_Repo_CodeName.
+Get_WARP_Client_Repo_CodeName() {
+    local KnownCodeNames CandidateCodeName
+    case ${SysInfo_OS_Name_lowercase} in
+    ubuntu)
+        KnownCodeNames="${WARP_Client_Repo_Ubuntu}"
+        ;;
+    debian)
+        KnownCodeNames="${WARP_Client_Repo_Debian}"
+        ;;
+    *)
+        KnownCodeNames="${WARP_Client_Repo_Ubuntu} ${WARP_Client_Repo_Debian}"
+        ;;
+    esac
+    for CandidateCodeName in "${SysInfo_OS_CodeName}" "${SysInfo_OS_CodeName_Upstream}"; do
+        if [[ -z ${CandidateCodeName} ]]; then
+            continue
+        fi
+        if [[ " ${KnownCodeNames} " = *" ${CandidateCodeName} "* ]]; then
+            WARP_Client_Repo_CodeName="${CandidateCodeName}"
+            return 0
+        fi
+        log WARN "${CandidateCodeName} is not a known Cloudflare WARP release, checking the repository..."
+        if Check_WARP_Client_Repo_CodeName "${CandidateCodeName}"; then
+            log INFO "The repository has packages for ${CandidateCodeName}."
+            WARP_Client_Repo_CodeName="${CandidateCodeName}"
+            return 0
+        fi
+    done
+    log ERROR "Cloudflare does not publish WARP packages for ${SysInfo_OS_Name_Full} (${SysInfo_OS_CodeName})."
+    log INFO "Supported Ubuntu releases: ${WARP_Client_Repo_Ubuntu}"
+    log INFO "Supported Debian releases: ${WARP_Client_Repo_Debian}"
+    exit 1
+}
+
 Install_WARP_Client_Debian() {
-    if [[ ${SysInfo_OS_Name_lowercase} = ubuntu ]]; then
-        case ${SysInfo_OS_CodeName} in
-        bionic | focal | jammy) ;;
-        *)
-            log ERROR "This operating system is not supported."
-            exit 1
-            ;;
-        esac
-    elif [[ ${SysInfo_OS_Name_lowercase} = debian ]]; then
-        case ${SysInfo_OS_CodeName} in
-        bookworm | buster | bullseye) ;;
-        *)
-            log ERROR "This operating system is not supported."
-            exit 1
-            ;;
-        esac
-    fi
+    Get_WARP_Client_Repo_CodeName
     Install_Requirements_Debian
-    curl https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${SysInfo_OS_CodeName} main" | tee /etc/apt/sources.list.d/cloudflare-client.list
+    curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+    echo "deb [arch=${SysInfo_Arch_deb} signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ ${WARP_Client_Repo_CodeName} main" | tee /etc/apt/sources.list.d/cloudflare-client.list
     apt update
     apt install cloudflare-warp -y
 }
 
 Install_WARP_Client_CentOS() {
-    if [[ ${SysInfo_OS_Ver_major} = 8 ]]; then
-        rpm -ivh http://pkg.cloudflareclient.com/cloudflare-release-el8.rpm
-        yum install cloudflare-warp -y
-    else
-        log ERROR "This operating system is not supported."
+    if [[ ${SysInfo_OS_Ver_major} -lt 9 ]]; then
+        log ERROR "This operating system is not supported: ${SysInfo_OS_Name_Full}"
+        log INFO "Cloudflare WARP requires RHEL/CentOS 9 or later."
         exit 1
     fi
+    # RHEL 9+ packages pull in the tray icon and captive portal webview from EPEL.
+    if ! rpm -q epel-release >/dev/null 2>&1; then
+        yum install epel-release -y || yum install https://dl.fedoraproject.org/pub/epel/epel-release-latest-${SysInfo_OS_Ver_major}.noarch.rpm -y
+    fi
+    rpm --import https://pkg.cloudflareclient.com/pubkey.gpg
+    curl -fsSL https://pkg.cloudflareclient.com/cloudflare-warp-ascii.repo -o /etc/yum.repos.d/cloudflare-warp.repo
+    yum install cloudflare-warp -y
 }
 
 Check_WARP_Client() {
@@ -193,7 +255,7 @@ Check_WARP_Client() {
 Install_WARP_Client() {
     Print_System_Info
     log INFO "Installing Cloudflare WARP Client..."
-    if [[ ${SysInfo_Arch} != x86_64 ]]; then
+    if [[ -z ${SysInfo_Arch_deb} ]]; then
         log ERROR "This CPU architecture is not supported: ${SysInfo_Arch}"
         exit 1
     fi
@@ -205,7 +267,11 @@ Install_WARP_Client() {
         Install_WARP_Client_CentOS
         ;;
     *)
-        if [[ ${SysInfo_RelatedOS} = *rhel* || ${SysInfo_RelatedOS} = *fedora* ]]; then
+        # Derivatives report their own ID (Linux Mint is ID=linuxmint), so the
+        # family they are built from decides the package manager path.
+        if [[ ${SysInfo_RelatedOS} = *ubuntu* || ${SysInfo_RelatedOS} = *debian* ]]; then
+            Install_WARP_Client_Debian
+        elif [[ ${SysInfo_RelatedOS} = *rhel* || ${SysInfo_RelatedOS} = *fedora* ]]; then
             Install_WARP_Client_CentOS
         else
             log ERROR "This operating system is not supported."
@@ -232,10 +298,15 @@ Uninstall_WARP_Client() {
         ;;
     *centos* | *rhel*)
         yum remove cloudflare-warp -y
+        rm -f /etc/yum.repos.d/cloudflare-warp.repo
         ;;
     *)
-        if [[ ${SysInfo_RelatedOS} = *rhel* || ${SysInfo_RelatedOS} = *fedora* ]]; then
+        if [[ ${SysInfo_RelatedOS} = *ubuntu* || ${SysInfo_RelatedOS} = *debian* ]]; then
+            apt purge cloudflare-warp -y
+            rm -f /etc/apt/sources.list.d/cloudflare-client.list /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+        elif [[ ${SysInfo_RelatedOS} = *rhel* || ${SysInfo_RelatedOS} = *fedora* ]]; then
             yum remove cloudflare-warp -y
+            rm -f /etc/yum.repos.d/cloudflare-warp.repo
         else
             log ERROR "This operating system is not supported."
             exit 1
@@ -257,12 +328,26 @@ Restart_WARP_Client() {
     fi
 }
 
+# Cloudflare removed the deprecated warp-cli subcommands in the 2024.8 releases
+# (`register` -> `registration new`, `set-mode` -> `mode`, ...), so pick the
+# spelling the installed client actually understands.
+WARP_CLI_Supports() {
+    warp-cli --help 2>&1 | grep -qE "^[[:space:]]+${1}([[:space:]]|$)"
+}
+
 Init_WARP_Client() {
     Check_WARP_Client
     if [[ ${WARP_Client_SelfStart} != enabled || ${WARP_Client_Status} != active ]]; then
         Install_WARP_Client
     fi
-    if [[ $(warp-cli --accept-tos account) = *Missing* ]]; then
+    if WARP_CLI_Supports registration; then
+        local Registration
+        Registration="$(warp-cli --accept-tos registration show 2>&1)"
+        if [[ ${Registration} = *[Mm]issing* || ${Registration} = *[Ee]rror* || ${Registration} = *"not registered"* ]]; then
+            log INFO "Cloudflare WARP Account Registration in progress..."
+            warp-cli --accept-tos registration new
+        fi
+    elif [[ $(warp-cli --accept-tos account) = *Missing* ]]; then
         log INFO "Cloudflare WARP Account Registration in progress..."
         warp-cli --accept-tos register
     fi
@@ -271,20 +356,28 @@ Init_WARP_Client() {
 Connect_WARP() {
     log INFO "Connecting to WARP..."
     warp-cli --accept-tos connect
-    log INFO "Enable WARP Always-On..."
-    warp-cli --accept-tos enable-always-on
+    if WARP_CLI_Supports enable-always-on; then
+        log INFO "Enable WARP Always-On..."
+        warp-cli --accept-tos enable-always-on
+    fi
 }
 
 Disconnect_WARP() {
-    log INFO "Disable WARP Always-On..."
-    warp-cli --accept-tos disable-always-on
+    if WARP_CLI_Supports disable-always-on; then
+        log INFO "Disable WARP Always-On..."
+        warp-cli --accept-tos disable-always-on
+    fi
     log INFO "Disconnect from WARP..."
     warp-cli --accept-tos disconnect
 }
 
 Set_WARP_Mode_Proxy() {
     log INFO "Setting up WARP Proxy Mode..."
-    warp-cli --accept-tos set-mode proxy
+    if WARP_CLI_Supports mode; then
+        warp-cli --accept-tos mode proxy
+    else
+        warp-cli --accept-tos set-mode proxy
+    fi
 }
 
 Enable_WARP_Client_Proxy() {
@@ -295,7 +388,10 @@ Enable_WARP_Client_Proxy() {
 }
 
 Get_WARP_Proxy_Port() {
-    WARP_Proxy_Port='40000'
+    WARP_Proxy_Port=$(warp-cli --accept-tos settings 2>/dev/null | grep -i 'proxy port' | grep -oE '[0-9]+' | tail -1)
+    if [[ -z ${WARP_Proxy_Port} ]]; then
+        WARP_Proxy_Port='40000'
+    fi
 }
 
 Print_Delimiter() {
@@ -303,12 +399,90 @@ Print_Delimiter() {
     echo
 }
 
+# wgcf and wireguard-go used to be installed by piping two helper scripts from
+# P3TERX/script into bash. They are inlined below so that warp.sh depends on no
+# other repository and stays runnable as a single file.
+
+# Maps the running architecture onto the keyword a project uses to name its
+# release assets, into Release_Arch_Keyword. Projects differ in the separator
+# ('linux_amd64' vs 'linux-amd64') and in how they spell 32 bit ARM.
+Get_Release_Arch_Keyword() {
+    local Separator="${1}" ArmKeyword="${2}" OS_Arch PkgTool
+    if [[ $(command -v apk) ]]; then
+        PkgTool='(apk)'
+        OS_Arch=$(apk --print-arch)
+    elif [[ $(command -v dpkg) ]]; then
+        PkgTool='(dpkg)'
+        OS_Arch=$(dpkg --print-architecture | awk -F- '{ print $NF }')
+    else
+        OS_Arch=$(uname -m)
+    fi
+    case ${OS_Arch} in
+    *86)
+        Release_Arch_Keyword="linux${Separator}386"
+        ;;
+    x86_64 | amd64)
+        Release_Arch_Keyword="linux${Separator}amd64"
+        ;;
+    aarch64 | arm64)
+        Release_Arch_Keyword="linux${Separator}arm64"
+        ;;
+    arm*)
+        Release_Arch_Keyword="linux${Separator}${ArmKeyword}"
+        ;;
+    *)
+        log ERROR "Unsupported architecture: ${OS_Arch} ${PkgTool}"
+        exit 1
+        ;;
+    esac
+    log INFO "Architecture: ${OS_Arch} ${PkgTool}"
+}
+
+# Installs the latest release binary of a GitHub project into Bin_InstallDir.
+#   $1 binary name                  $2 GitHub <owner>/<repo>
+#   $3 release asset keyword        $4 'archive' for a .tar.gz asset, else 'binary'
+#   $5 flag that makes the binary print something once it works
+Install_GitHub_Binary() {
+    local BinName="${1}" Repo="${2}" AssetKeyword="${3}" AssetType="${4}" VersionFlag="${5}"
+    local BinFile="${Bin_InstallDir}/${BinName}" AssetFilter DownloadURL
+    if [[ ${AssetType} = archive ]]; then
+        AssetFilter='browser_download_url.*gz"'
+    else
+        AssetFilter='browser_download_url'
+    fi
+    log INFO "Getting the ${BinName} download URL..."
+    DownloadURL=$(curl -fsSL "${GitHub_API_URL}/${Repo}/releases/latest" | grep "${AssetFilter}" | cut -d'"' -f4 | grep "${AssetKeyword}")
+    if [[ -z ${DownloadURL} ]]; then
+        log ERROR "No ${BinName} release asset matching '${AssetKeyword}' was found."
+        exit 1
+    fi
+    log INFO "Download URL: ${DownloadURL}"
+    log INFO "Installing ${BinName}..."
+    mkdir -p ${Bin_InstallDir}
+    if [[ ${AssetType} = archive ]]; then
+        curl -LS "${DownloadURL}" | tar xzC ${Bin_InstallDir} ${BinName}
+    else
+        curl -LS "${DownloadURL}" -o ${BinFile}
+    fi
+    chmod +x ${BinFile}
+    if [[ ! $(echo ${PATH} | grep ${Bin_InstallDir}) ]]; then
+        ln -sf ${BinFile} /usr/bin/${BinName}
+    fi
+    if [[ -s ${BinFile} && $(${BinFile} ${VersionFlag} 2>/dev/null) ]]; then
+        log INFO "${BinName} has been installed."
+    else
+        log ERROR "${BinName} installation failed!"
+        exit 1
+    fi
+}
+
 Install_wgcf() {
-    curl -fsSL git.io/wgcf.sh | bash
+    Get_Release_Arch_Keyword '_' 'armv7'
+    Install_GitHub_Binary wgcf ViRb3/wgcf "${Release_Arch_Keyword}" binary -h
 }
 
 Uninstall_wgcf() {
-    rm -f /usr/local/bin/wgcf
+    rm -f ${Bin_InstallDir}/wgcf /usr/bin/wgcf
 }
 
 Register_WARP_Account() {
@@ -355,6 +529,29 @@ Load_WGCF_Profile() {
     fi
 }
 
+Check_APT_Package_Available() {
+    [[ $(apt-cache policy "${1}" 2>/dev/null | grep -m1 'Candidate:' | grep -v '(none)') ]]
+}
+
+# wg-quick only writes the `DNS =` line through a resolvconf implementation.
+# openresolv provided it up to Ubuntu 22.04 / Debian 12, but Ubuntu dropped the
+# package from 24.04 onwards, where systemd-resolved ships the resolvconf shim
+# instead. Nothing here is needed when the profile carries no DNS line at all.
+Install_ResolvConf_Debian() {
+    if [[ ${WireGuard_Interface_DNS_Enabled} != 1 ]] || [[ $(command -v resolvconf) ]]; then
+        return 0
+    fi
+    log INFO "Installing a resolvconf provider for the WireGuard DNS setting..."
+    if Check_APT_Package_Available openresolv; then
+        apt install openresolv -y
+    elif Check_APT_Package_Available systemd-resolved; then
+        apt install systemd-resolved -y
+    else
+        log WARN "No resolvconf provider found. wg-quick may fail to apply the DNS setting."
+        log WARN "Re-run without --dns to leave DNS to the system resolver."
+    fi
+}
+
 Install_WireGuardTools_Debian() {
     case ${SysInfo_OS_Ver_major} in
     10)
@@ -363,20 +560,24 @@ Install_WireGuardTools_Debian() {
         fi
         ;;
     *)
-        if [[ ${SysInfo_OS_Ver_major} -lt 10 ]]; then
+        # Rolling releases (Debian testing/sid, Kali) carry no VERSION_ID, which
+        # would otherwise compare as 0 and be rejected as too old.
+        if [[ ${SysInfo_OS_Ver_major} =~ ^[0-9]+$ && ${SysInfo_OS_Ver_major} -lt 10 ]]; then
             log ERROR "This operating system is not supported."
             exit 1
         fi
         ;;
     esac
     apt update
-    apt install iproute2 openresolv -y
+    apt install iproute2 -y
+    Install_ResolvConf_Debian
     apt install wireguard-tools --no-install-recommends -y
 }
 
 Install_WireGuardTools_Ubuntu() {
     apt update
-    apt install iproute2 openresolv -y
+    apt install iproute2 -y
+    Install_ResolvConf_Debian
     apt install wireguard-tools --no-install-recommends -y
 }
 
@@ -390,7 +591,10 @@ Install_WireGuardTools_Fedora() {
 }
 
 Install_WireGuardTools_Arch() {
-    pacman -Sy iproute2 openresolv wireguard-tools --noconfirm
+    pacman -Sy iproute2 wireguard-tools --noconfirm
+    if [[ ${WireGuard_Interface_DNS_Enabled} = 1 && -z $(command -v resolvconf) ]]; then
+        pacman -S openresolv --noconfirm
+    fi
 }
 
 Install_WireGuardTools() {
@@ -412,8 +616,14 @@ Install_WireGuardTools() {
         Install_WireGuardTools_Arch
         ;;
     *)
-        if [[ ${SysInfo_RelatedOS} = *rhel* || ${SysInfo_RelatedOS} = *fedora* ]]; then
+        if [[ ${SysInfo_RelatedOS} = *ubuntu* ]]; then
+            Install_WireGuardTools_Ubuntu
+        elif [[ ${SysInfo_RelatedOS} = *debian* ]]; then
+            Install_WireGuardTools_Debian
+        elif [[ ${SysInfo_RelatedOS} = *rhel* || ${SysInfo_RelatedOS} = *fedora* ]]; then
             Install_WireGuardTools_CentOS
+        elif [[ ${SysInfo_RelatedOS} = *arch* ]]; then
+            Install_WireGuardTools_Arch
         else
             log ERROR "This operating system is not supported."
             exit 1
@@ -422,14 +632,35 @@ Install_WireGuardTools() {
     esac
 }
 
+Install_WireGuardGo_Binary() {
+    log INFO "Installing wireguard-go..."
+    # Debian and Ubuntu package wireguard-go and keep it patched, so prefer that
+    # over a prebuilt binary from a third party release page. No other supported
+    # distribution ships it, and those fall through to the release binary.
+    if [[ $(command -v apt-get) ]] && Check_APT_Package_Available wireguard-go; then
+        apt install wireguard-go -y && return 0
+        log WARN "The wireguard-go package failed to install, falling back to a release binary."
+    fi
+    Get_Release_Arch_Keyword '-' 'arm\.'
+    Install_GitHub_Binary wireguard-go P3TERX/wireguard-go-builder "${Release_Arch_Keyword}" archive --version
+}
+
+# WireGuard was merged into the mainline kernel in 5.6. Below that, and inside
+# containers that cannot load kernel modules, wg-quick needs the userspace
+# implementation instead.
+Check_Kernel_HasWireGuard() {
+    [[ ${SysInfo_Kernel_Ver_major} -gt 5 ]] ||
+        [[ ${SysInfo_Kernel_Ver_major} -eq 5 && ${SysInfo_Kernel_Ver_minor} -ge 6 ]]
+}
+
 Install_WireGuardGo() {
     case ${SysInfo_Virt} in
     openvz | lxc*)
-        curl -fsSL git.io/wireguard-go.sh | bash
+        Install_WireGuardGo_Binary
         ;;
     *)
-        if [[ ${SysInfo_Kernel_Ver_major} -lt 5 || ${SysInfo_Kernel_Ver_minor} -lt 6 ]]; then
-            curl -fsSL git.io/wireguard-go.sh | bash
+        if ! Check_Kernel_HasWireGuard; then
+            Install_WireGuardGo_Binary
         fi
         ;;
     esac
@@ -649,17 +880,34 @@ Get_WireGuard_Interface_MTU() {
     log INFO "WireGuard MTU: ${WireGuard_Interface_MTU}"
 }
 
+Set_WireGuard_Interface_DNS() {
+    if [[ ${WireGuard_Interface_DNS_Custom} ]]; then
+        WireGuard_Interface_DNS="${WireGuard_Interface_DNS_Custom}"
+    elif [[ ${IPv4Status} = off && ${IPv6Status} = on ]]; then
+        WireGuard_Interface_DNS="${WireGuard_Interface_DNS_64}"
+    else
+        WireGuard_Interface_DNS="${WireGuard_Interface_DNS_46}"
+    fi
+}
+
 Generate_WireGuardProfile_Interface() {
     Get_WireGuard_Interface_MTU
     log INFO "WireGuard profile (${WireGuard_ConfPath}) generation in progress..."
+    mkdir -p "$(dirname ${WireGuard_ConfPath})"
     cat <<EOF >${WireGuard_ConfPath}
-# Generated by P3TERX/warp.sh
-# Visit https://github.com/P3TERX/warp.sh for more information
+# Generated by vcarus/warp.sh
+# Visit https://github.com/vcarus/warp.sh for more information
 
 [Interface]
 PrivateKey = ${WireGuard_Interface_PrivateKey}
 Address = ${WireGuard_Interface_Address}
-DNS = ${WireGuard_Interface_DNS}
+EOF
+    if [[ ${WireGuard_Interface_DNS_Enabled} = 1 ]]; then
+        echo "DNS = ${WireGuard_Interface_DNS}" >>${WireGuard_ConfPath}
+    else
+        log INFO "DNS is left to the system resolver. Use --dns to let WireGuard set it."
+    fi
+    cat <<EOF >>${WireGuard_ConfPath}
 MTU = ${WireGuard_Interface_MTU}
 EOF
 }
@@ -914,11 +1162,7 @@ Set_WARP_IPv4() {
     Install_WireGuard
     Get_IP_addr
     Load_WGCF_Profile
-    if [[ ${IPv4Status} = off && ${IPv6Status} = on ]]; then
-        WireGuard_Interface_DNS="${WireGuard_Interface_DNS_64}"
-    else
-        WireGuard_Interface_DNS="${WireGuard_Interface_DNS_46}"
-    fi
+    Set_WireGuard_Interface_DNS
     WireGuard_Peer_AllowedIPs="${WireGuard_Peer_AllowedIPs_IPv4}"
     Check_WireGuard_Peer_Endpoint
     Generate_WireGuardProfile_Interface
@@ -935,11 +1179,7 @@ Set_WARP_IPv6() {
     Install_WireGuard
     Get_IP_addr
     Load_WGCF_Profile
-    if [[ ${IPv4Status} = off && ${IPv6Status} = on ]]; then
-        WireGuard_Interface_DNS="${WireGuard_Interface_DNS_64}"
-    else
-        WireGuard_Interface_DNS="${WireGuard_Interface_DNS_46}"
-    fi
+    Set_WireGuard_Interface_DNS
     WireGuard_Peer_AllowedIPs="${WireGuard_Peer_AllowedIPs_IPv6}"
     Check_WireGuard_Peer_Endpoint
     Generate_WireGuardProfile_Interface
@@ -956,7 +1196,7 @@ Set_WARP_DualStack() {
     Install_WireGuard
     Get_IP_addr
     Load_WGCF_Profile
-    WireGuard_Interface_DNS="${WireGuard_Interface_DNS_46}"
+    Set_WireGuard_Interface_DNS
     WireGuard_Peer_AllowedIPs="${WireGuard_Peer_AllowedIPs_DualStack}"
     Check_WireGuard_Peer_Endpoint
     Generate_WireGuardProfile_Interface
@@ -976,7 +1216,7 @@ Set_WARP_DualStack_nonGlobal() {
     Install_WireGuard
     Get_IP_addr
     Load_WGCF_Profile
-    WireGuard_Interface_DNS="${WireGuard_Interface_DNS_46}"
+    Set_WireGuard_Interface_DNS
     WireGuard_Peer_AllowedIPs="${WireGuard_Peer_AllowedIPs_DualStack}"
     Check_WireGuard_Peer_Endpoint
     Generate_WireGuardProfile_Interface
@@ -1145,7 +1385,15 @@ Print_Usage() {
 Cloudflare WARP Installer [${shVersion}]
 
 USAGE:
-    bash <(curl -fsSL git.io/warp.sh) [SUBCOMMAND]
+    bash <(curl -fsSL https://raw.githubusercontent.com/vcarus/warp.sh/main/warp.sh) [SUBCOMMAND]
+
+OPTIONS:
+    --dns           Let WireGuard manage DNS (writes 'DNS = ${WireGuard_Interface_DNS_46}')
+    --dns=<SERVERS> Let WireGuard manage DNS with the given comma separated servers
+    --no-dns        Leave DNS to the system resolver (default)
+
+    The same can be set with the WARP_DNS environment variable, e.g.
+    WARP_DNS=on, WARP_DNS=off, WARP_DNS=1.1.1.1,1.0.0.1
 
 SUBCOMMANDS:
     install         Install Cloudflare WARP Official Linux Client
@@ -1175,9 +1423,44 @@ cat <<-'EOM'
   [0;1;36;96m\[0m [0;1;34;94mV[0m  [0;1;35;95mV[0m [0;1;31;91m/[0m [0;1;33;93m_[0;1;32;92m__[0m [0;1;36;96m\[0;1;34;94m|[0m  [0;1;35;95m_[0m [0;1;31;91m<[0;1;33;93m|[0m  [0;1;32;92m_[0;1;36;96m_/[0m   [0;1;35;95m|[0m [0;1;31;91m|[0;1;33;93m|[0m [0;1;32;92m|[0m [0;1;36;96m|[0m [0;1;34;94m\_[0;1;35;95m_[0m [0;1;31;91m\[0m [0;1;33;93m||[0m [0;1;32;92m([0;1;36;96m_|[0m [0;1;34;94m|[0m [0;1;35;95m|[0m [0;1;31;91m|[0m  [0;1;32;92m__[0;1;36;96m/[0m [0;1;34;94m|[0m   
    [0;1;34;94m\[0;1;35;95m_/[0;1;31;91m\_[0;1;33;93m/_[0;1;32;92m/[0m   [0;1;34;94m\_[0;1;35;95m\_[0;1;31;91m|[0m [0;1;33;93m\_[0;1;32;92m\_[0;1;36;96m|[0m     [0;1;31;91m|_[0;1;33;93m__[0;1;32;92m|_[0;1;36;96m|[0m [0;1;34;94m|_[0;1;35;95m|_[0;1;31;91m__[0;1;33;93m/\[0;1;32;92m__[0;1;36;96m\_[0;1;34;94m_,[0;1;35;95m_|[0;1;31;91m_|[0;1;33;93m_|[0;1;32;92m\_[0;1;36;96m__[0;1;34;94m|_[0;1;35;95m|[0m   
                                                                     
-Copyright (C) P3TERX.COM | https://github.com/P3TERX/warp.sh
+Copyright (C) P3TERX.COM | Fork: https://github.com/vcarus/warp.sh
 
 EOM
+
+case "$(echo "${WARP_DNS}" | tr '[:upper:]' '[:lower:]')" in
+'') ;;
+off | 0 | false | no | disable | disabled)
+    WireGuard_Interface_DNS_Enabled='0'
+    ;;
+on | 1 | true | yes | enable | enabled | default)
+    WireGuard_Interface_DNS_Enabled='1'
+    ;;
+*)
+    WireGuard_Interface_DNS_Enabled='1'
+    WireGuard_Interface_DNS_Custom="${WARP_DNS}"
+    ;;
+esac
+
+WARP_Subcommands=()
+for Argument in "$@"; do
+    case "${Argument}" in
+    --dns)
+        WireGuard_Interface_DNS_Enabled='1'
+        ;;
+    --dns=*)
+        WireGuard_Interface_DNS_Enabled='1'
+        WireGuard_Interface_DNS_Custom="${Argument#*=}"
+        ;;
+    --no-dns)
+        WireGuard_Interface_DNS_Enabled='0'
+        WireGuard_Interface_DNS_Custom=''
+        ;;
+    *)
+        WARP_Subcommands+=("${Argument}")
+        ;;
+    esac
+done
+set -- "${WARP_Subcommands[@]}"
 
 if [ $# -ge 1 ]; then
     Get_System_Info

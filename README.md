@@ -4,6 +4,8 @@
 
 A Bash script that automatically installs and configures CloudFlare WARP in Linux, connects to WARP networks with WARP official client or WireGuard.
 
+A fork of [P3TERX/warp.sh](https://github.com/P3TERX/warp.sh), updated for current distributions and Cloudflare package repositories. See [Changes in this fork](#changes-in-this-fork).
+
 ## Features
 
 - Automatically install CloudFlare WARP Official Linux Client
@@ -18,7 +20,13 @@ A Bash script that automatically installs and configures CloudFlare WARP in Linu
 
 ### WARP Official Linux Client
 
-Official WARP client support is currently limited to x86_64 platforms, see OS Support for details: https://pkg.cloudflareclient.com
+Cloudflare publishes `amd64` and `arm64` packages for these releases, see https://pkg.cloudflareclient.com for the authoritative list:
+
+- Ubuntu: 26.04 (resolute), 24.04 (noble), 22.04 (jammy). Older builds exist for focal, bionic and xenial.
+- Debian: 13 (trixie), 12 (bookworm). Older builds exist for bullseye, buster and stretch.
+- RHEL / CentOS: 10 and 9, both requiring [EPEL](https://docs.fedoraproject.org/en-US/epel/).
+
+Releases outside this list are probed against the repository before the script gives up, so a newer distribution that Cloudflare has started building for will install without waiting for a script update. Distributions derived from Ubuntu or Debian fall back to their upstream codename.
 
 ### WARP WireGuard Network Mode
 
@@ -42,9 +50,9 @@ Supported platform architecture:
 ## Usage
 
 ```bash
-bash <(curl -fsSL git.io/warp.sh) [SUBCOMMAND]
+bash <(curl -fsSL https://raw.githubusercontent.com/vcarus/warp.sh/main/warp.sh) [SUBCOMMAND]
 # or
-wget git.io/warp.sh
+wget https://raw.githubusercontent.com/vcarus/warp.sh/main/warp.sh
 bash warp.sh [SUBCOMMAND]
 ```
 
@@ -69,32 +77,64 @@ help            Prints this message or the help of the given subcommand(s)
 menu            Chinese special features menu
 ```
 
+### Options
+
+```
+--dns           Let WireGuard manage DNS (writes a 'DNS =' line into the profile)
+--dns=<SERVERS> Let WireGuard manage DNS with the given comma separated servers
+--no-dns        Leave DNS to the system resolver (default)
+```
+
+The generated WireGuard profile carries no `DNS =` line by default, so your existing resolver configuration is left untouched. This also avoids depending on a resolvconf provider: `wg-quick` needs one to apply that line, and `openresolv` was dropped from the Ubuntu archive in 24.04, where `systemd-resolved` ships the shim instead.
+
+Opt back in with the flags above, or with the `WARP_DNS` environment variable:
+
+```bash
+bash warp.sh wg4 --dns
+bash warp.sh wg4 --dns=1.1.1.1,1.0.0.1
+WARP_DNS=1.1.1.1,1.0.0.1 bash warp.sh wg4
+```
+
 ### Example
 
 - Install and automatically configure the Proxy Mode feature of the WARP client, enable the local loopback port 40000, and use an application that supports SOCKS5 to connect to this port.
     ```
-    bash <(curl -fsSL git.io/warp.sh) proxy
+    bash <(curl -fsSL https://raw.githubusercontent.com/vcarus/warp.sh/main/warp.sh) proxy
     ```
 
 - Install and automatically configure WARP IPv6 Network (with WireGuard)，Giving your Linux server access to IPv6 networks.
     ```
-    bash <(curl -fsSL git.io/warp.sh) wg6
+    bash <(curl -fsSL https://raw.githubusercontent.com/vcarus/warp.sh/main/warp.sh) wg6
     ```
 
 - This Bash script is also a good WireGuard installer.
     ```
-    bash <(curl -fsSL git.io/warp.sh) wg
+    bash <(curl -fsSL https://raw.githubusercontent.com/vcarus/warp.sh/main/warp.sh) wg
     ```
+
+## Changes in this fork
+
+- Ubuntu 24.04 / 26.04 and Debian 13 are recognised, and unknown releases are probed against the Cloudflare repository instead of being rejected outright.
+- `arm64` is supported; Cloudflare now publishes it for every release.
+- The RHEL / CentOS path uses Cloudflare's current `cloudflare-warp-ascii.repo`, replacing the `cloudflare-release-el8.rpm` URL that now 404s.
+- `warp-cli` invocations adapt to the post-2024.8 subcommand names (`registration new`, `mode`), which replaced the removed `register` and `set-mode`.
+- The WireGuard profile no longer sets DNS by default, so `openresolv` — dropped from the Ubuntu archive in 24.04 — is not required. See [Options](#options).
+- `wgcf` and `wireguard-go` are installed by inlined logic rather than by piping two scripts from another repository, so `warp.sh` is self-contained. `wireguard-go` now prefers the distribution package where one exists.
+- Fixed the kernel version test that decides whether the userspace WireGuard implementation is needed; it wrongly installed it on every 6.0–6.5 kernel, Debian 12 included.
+- Ubuntu and Debian derivatives (Linux Mint, Pop!\_OS, Kali, Raspberry Pi OS) are routed by `ID_LIKE`, so they are no longer rejected for reporting their own `ID`. The same now applies to Arch derivatives for `wireguard-tools`.
+- Rolling releases that carry no `VERSION_ID` (Debian testing/sid, Kali) are no longer rejected as being older than Debian 10.
 
 ## Credits
 
 - [Cloudflare WARP](https://1.1.1.1/)
 - [WireGuard](https://www.wireguard.com/)
 - [ViRb3/wgcf](https://github.com/ViRb3/wgcf)
+- [P3TERX/wireguard-go-builder](https://github.com/P3TERX/wireguard-go-builder)
+- [P3TERX/script](https://github.com/P3TERX/script) — the `wgcf` and `wireguard-go` installers, now inlined into `warp.sh`
 
 ## License
 
-[MIT](https://github.com/P3TERX/warp.sh/blob/main/LICENSE) © **[P3TERX](https://p3terx.com/)**
+[MIT](https://github.com/vcarus/warp.sh/blob/main/LICENSE) © **[P3TERX](https://p3terx.com/)**, modifications © **[vcarus](https://github.com/vcarus)**
 
 ## Notice of Non-Affiliation and Disclaimer
 

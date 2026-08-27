@@ -71,6 +71,9 @@ wgd             Configuration WARP Dual Stack Global Network (with WireGuard), a
 wgx             Configuration WARP Non-Global Network (with WireGuard), set fwmark or interface IP Address to use the WARP network
 rwg             Restart WARP WireGuard service
 dwg             Disable WARP WireGuard service
+keepalive       Enable the WARP WireGuard keepalive: a timer that restarts the tunnel when its handshake dies
+unkeepalive     Disable the WARP WireGuard keepalive
+keepalive-check Run a single keepalive check now
 status          Prints status information
 version         Prints version information
 help            Prints this message or the help of the given subcommand(s)
@@ -94,6 +97,45 @@ bash warp.sh wg4 --dns
 bash warp.sh wg4 --dns=1.1.1.1,1.0.0.1
 WARP_DNS=1.1.1.1,1.0.0.1 bash warp.sh wg4
 ```
+
+### Keepalive
+
+A WireGuard tunnel can stop passing traffic while the interface still looks up: the
+handshake expires, the host's address rotates, or the endpoint stops answering. The
+generated profile now carries `PersistentKeepalive = 25`, which keeps the NAT mapping
+alive and makes the peer rekey on a fixed cadence, so most of those recover on their
+own. For the rest there is a systemd timer:
+
+```bash
+bash warp.sh keepalive
+```
+
+It installs `/usr/local/bin/warp-keepalive` plus `warp-keepalive.service` and
+`warp-keepalive.timer`, checks the tunnel every 60 seconds, and restarts
+`wg-quick@wgcf` when it is dead. What counts as dead is the age of the last handshake
+(`wg show wgcf latest-handshakes`) rather than a single failed ping, which a
+momentarily lossy link would trip.
+
+Restarting is the only repair it performs, and it is bounded:
+
+- Two consecutive failed checks are required before anything happens.
+- If the IPv4 underlay carrying the tunnel is down, it does nothing — a restart cannot
+  fix that. This gate is skipped for profiles that route `0.0.0.0/0`, where the probe
+  could not tell the underlay and the tunnel apart.
+- A restart is followed by a 120 second cooldown, and at most 3 restarts happen per
+  hour. Past that it stops and says so rather than looping.
+- While the unit is disabled — after `warp.sh dwg`, or during a `warp.sh wg6` — it
+  stands down, so it never fights a reconfiguration.
+
+```bash
+warp.sh status                      # shows whether the keepalive is enabled
+warp.sh keepalive-check             # run one check now
+journalctl -u warp-keepalive -f     # watch what it decides
+warp.sh unkeepalive                 # remove the timer, helper and state
+```
+
+`unkeepalive` leaves `PersistentKeepalive` in the profile; it is a plain WireGuard
+setting that is worth keeping either way.
 
 ### Example
 
@@ -123,6 +165,7 @@ WARP_DNS=1.1.1.1,1.0.0.1 bash warp.sh wg4
 - Fixed the kernel version test that decides whether the userspace WireGuard implementation is needed; it wrongly installed it on every 6.0–6.5 kernel, Debian 12 included.
 - Ubuntu and Debian derivatives (Linux Mint, Pop!\_OS, Kali, Raspberry Pi OS) are routed by `ID_LIKE`, so they are no longer rejected for reporting their own `ID`. The same now applies to Arch derivatives for `wireguard-tools`.
 - Rolling releases that carry no `VERSION_ID` (Debian testing/sid, Kali) are no longer rejected as being older than Debian 10.
+- The generated WireGuard profile sets `PersistentKeepalive = 25`, and `warp.sh keepalive` installs a rate limited systemd timer that restarts a tunnel whose handshake has died. See [Keepalive](#keepalive).
 
 ### Hardening
 

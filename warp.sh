@@ -31,7 +31,7 @@
 # SOFTWARE.
 #
 
-shVersion='1.1.0'
+shVersion='1.1.1'
 
 FontColor_Red="\033[31m"
 FontColor_Red_Bold="\033[1;31m"
@@ -1491,6 +1491,23 @@ Check_WARP_WireGuard_Status() {
         ;;
     esac
     if [[ ${IPv4Status} = off && ${IPv6Status} = off ]]; then
+        # One failed round proves nothing: an underlay blip (a NAT gateway
+        # rotating its public IP, say) fails these probes exactly like a
+        # dead tunnel. Give the network a moment and measure again.
+        log WARN "Both IPv4 and IPv6 are unreachable, checking again in 10 seconds..."
+        sleep 10
+        Check_Network_Status_IPv4
+        Check_Network_Status_IPv6
+    fi
+    if [[ ${IPv4Status} = off && ${IPv6Status} = off ]]; then
+        # While IPv4 stays off the tunnel, its probe just measured the bare
+        # underlay, and a dead underlay is not a WARP failure: disabling the
+        # unit would keep the tunnel down long after the network returns,
+        # whereas an enabled unit is something the keepalive can repair.
+        if ! grep -q '^[[:space:]]*AllowedIPs.*0\.0\.0\.0/0' ${WireGuard_ConfPath} 2>/dev/null; then
+            log ERROR "The network under the tunnel is unreachable; this is not a WARP failure. Leaving WireGuard enabled."
+            exit 1
+        fi
         log ERROR "Cloudflare WARP network anomaly, WireGuard tunnel established failed."
         Disable_WireGuard
         exit 1

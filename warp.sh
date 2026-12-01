@@ -3,7 +3,7 @@
 # https://github.com/vcarus/warp.sh
 # Description: Cloudflare WARP Installer
 # System Required: Debian, Ubuntu, Fedora, CentOS, Oracle Linux, Arch Linux
-# Version: 1.1.0
+# Version: 1.2.0
 #
 # Fork of https://github.com/P3TERX/warp.sh
 #
@@ -31,7 +31,7 @@
 # SOFTWARE.
 #
 
-shVersion='1.1.1'
+shVersion='1.2.0'
 
 FontColor_Red="\033[31m"
 FontColor_Red_Bold="\033[1;31m"
@@ -127,9 +127,12 @@ Keepalive_Interval='60'
 # tunnel is dead rather than merely idle.
 Keepalive_Handshake_MaxAge='180'
 Keepalive_Fail_Threshold='2'
+# The wait before a restart. It doubles after each restart that did not bring
+# the tunnel back, up to the maximum, and returns to the cooldown once the
+# tunnel is healthy. Restarts of a dead tunnel then come 2, 4, 8 and 15 minutes
+# apart, and every 15 minutes after that.
 Keepalive_Cooldown='120'
-Keepalive_Max_Repairs='3'
-Keepalive_Repair_Window='3600'
+Keepalive_Max_Backoff='900'
 
 TestIPv4_1='1.0.0.1'
 TestIPv4_2='9.9.9.9'
@@ -922,8 +925,7 @@ StateDir='${Keepalive_StateDir}'
 Handshake_MaxAge=${Keepalive_Handshake_MaxAge}
 Fail_Threshold=${Keepalive_Fail_Threshold}
 Cooldown=${Keepalive_Cooldown}
-Max_Repairs=${Keepalive_Max_Repairs}
-Repair_Window=${Keepalive_Repair_Window}
+Max_Backoff=${Keepalive_Max_Backoff}
 Underlay_TestIP_1='${TestIPv4_1}'
 Underlay_TestIP_2='${TestIPv4_2}'
 TestIPv6_1='${TestIPv6_1}'
@@ -962,20 +964,22 @@ if [[ $(command -v flock) ]]; then
     }
 fi
 
+# Repairs counts the restarts since the tunnel was last healthy.
 Fail_Streak=0
 Last_Repair=0
-Window_Start=0
 Repairs=0
 if [[ -r ${StateFile} ]]; then
-    read -r Fail_Streak Last_Repair Window_Start Repairs <${StateFile}
+    read -r Fail_Streak Last_Repair Repairs <${StateFile}
 fi
 # A truncated or hand-edited state file must not make the arithmetic below throw.
-for Field in Fail_Streak Last_Repair Window_Start Repairs; do
+# A state file written before 1.2.0 has four fields; read joins the last two
+# into Repairs, which is then not a number and starts again from 0.
+for Field in Fail_Streak Last_Repair Repairs; do
     [[ ${!Field} =~ ^[0-9]+$ ]] || printf -v ${Field} '%s' 0
 done
 
 Save_State() {
-    printf '%s %s %s %s\n' ${Fail_Streak} ${Last_Repair} ${Window_Start} ${Repairs} >${StateFile}
+    printf '%s %s %s\n' ${Fail_Streak} ${Last_Repair} ${Repairs} >${StateFile}
 }
 
 Tunnel_Healthy() {
@@ -1020,7 +1024,10 @@ if ! grep -q '^[[:space:]]*AllowedIPs.*0\.0\.0\.0/0' ${ConfPath} 2>/dev/null; th
     if ! ping -c1 -W2 ${Underlay_TestIP_1} >/dev/null 2>&1 &&
         ! ping -c1 -W2 ${Underlay_TestIP_2} >/dev/null 2>&1; then
         log "The IPv4 underlay is down; a restart would not fix that. Skipping."
+        # The first restart after the underlay returns should not wait out a
+        # backoff earned while it was down.
         Fail_Streak=0
+        Repairs=0
         Save_State
         exit 0
     fi
@@ -1031,6 +1038,7 @@ if Tunnel_Healthy; then
         log "The tunnel recovered on its own."
     fi
     Fail_Streak=0
+    Repairs=0
     Save_State
     exit 0
 fi
@@ -1043,18 +1051,17 @@ if [[ ${Fail_Streak} -lt ${Fail_Threshold} ]]; then
     exit 0
 fi
 
-if [[ $((${Now} - ${Last_Repair})) -lt ${Cooldown} ]]; then
-    log "Restarted $((${Now} - ${Last_Repair}))s ago; giving it until the cooldown expires."
-    Save_State
-    exit 0
+# A restart that did not help is not worth repeating at once, but the tunnel
+# can come back on a later one, so the wait grows and never becomes a stop.
+Backoff=${Cooldown}
+for ((i = 1; i < Repairs && Backoff < Max_Backoff; i++)); do
+    Backoff=$((${Backoff} * 2))
+done
+if [[ ${Backoff} -gt ${Max_Backoff} ]]; then
+    Backoff=${Max_Backoff}
 fi
-
-if [[ $((${Now} - ${Window_Start})) -ge ${Repair_Window} ]]; then
-    Window_Start=${Now}
-    Repairs=0
-fi
-if [[ ${Repairs} -ge ${Max_Repairs} ]]; then
-    log "Already restarted ${Repairs} times in the last $((${Now} - ${Window_Start}))s. Something else is wrong; not restarting again until the window rolls over."
+if [[ $((${Now} - ${Last_Repair})) -lt ${Backoff} ]]; then
+    log "Restarted $((${Now} - ${Last_Repair}))s ago; the next restart is ${Backoff}s after the last one."
     Save_State
     exit 0
 fi
@@ -1066,7 +1073,7 @@ Last_Repair=${Now}
 Fail_Streak=0
 Save_State
 
-log "Restarting ${Unit} (attempt ${Repairs}/${Max_Repairs} this window)..."
+log "Restarting ${Unit} (restart ${Repairs} since the tunnel was last healthy)..."
 # The official client and wg-quick fight over the same routes, so the client is
 # parked for the restart the same way warp.sh does it.
 if [[ $(systemctl is-active warp-svc 2>/dev/null) = active ]]; then
@@ -1079,10 +1086,17 @@ fi
 
 sleep 10
 Now=$(date +%s)
+# The source port and the byte counters tell a handshake that got no answer
+# from one that was answered and still failed.
+Port=$(wg show ${Interface} listen-port 2>/dev/null)
+read -r Rx Tx < <(wg show ${Interface} transfer 2>/dev/null | awk 'NR==1{print $2, $3}')
+Detail="source port ${Port:-unknown}, ${Tx:-0} bytes sent, ${Rx:-0} bytes received"
 if Tunnel_Healthy; then
-    log "The tunnel is back up."
+    log "The tunnel is back up (${Detail})."
+    Repairs=0
+    Save_State
 else
-    log "Still unhealthy after the restart: ${Reason}."
+    log "Still unhealthy after the restart: ${Reason} (${Detail})."
 fi
 EOF
     mv -f ${Keepalive_Helper}.new ${Keepalive_Helper}

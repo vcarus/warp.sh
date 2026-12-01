@@ -122,8 +122,12 @@ Restarting is the only repair it performs, and it is bounded:
 - If the IPv4 underlay carrying the tunnel is down, it does nothing — a restart cannot
   fix that. This gate is skipped for profiles that route `0.0.0.0/0`, where the probe
   could not tell the underlay and the tunnel apart.
-- A restart is followed by a 120 second cooldown, and at most 3 restarts happen per
-  hour. Past that it stops and says so rather than looping.
+- A restart is followed by a 120 second cooldown. Each restart that does not bring
+  the tunnel back doubles the wait before the next one, up to 15 minutes, so a dead
+  tunnel is restarted 2, 4, 8 and 15 minutes apart and every 15 minutes after that.
+  The wait returns to 120 seconds once the tunnel is healthy.
+- After a restart the log line carries the WireGuard source port and the bytes sent
+  and received, which shows whether the endpoint answered at all.
 - While the unit is disabled — after `warp.sh dwg`, or during a `warp.sh wg6` — it
   stands down, so it never fights a reconfiguration.
 
